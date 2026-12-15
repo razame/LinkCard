@@ -50,22 +50,6 @@ chrome.runtime.onStartup.addListener(async () => {
   await syncState(false, 'Select a .txt file, open your LinkedIn Connections page, and click Start.');
 });
 
-const waitForTabComplete = (tabId) =>
-  new Promise((resolve) => {
-    chrome.tabs.get(tabId, (tab) => {
-      if (chrome.runtime.lastError || !tab) return resolve();
-      if (tab.status === 'complete') return resolve();
-
-      const listener = (updatedTabId, info) => {
-        if (updatedTabId === tabId && info.status === 'complete') {
-          chrome.tabs.onUpdated.removeListener(listener);
-          resolve();
-        }
-      };
-      chrome.tabs.onUpdated.addListener(listener);
-    });
-  });
-
 chrome.runtime.onMessage.addListener((msg, _sender, sendResponse) => {
   if (msg.action === 'GET_STATUS') {
     chrome.storage.local.get(['isRunning', 'statusText'], (data) => {
@@ -178,214 +162,130 @@ async function startFullWorkflow(connectionsTabId, shouldAutoScroll) {
   await runSequentialScrape(profileUrls, fileHandle);
 }
 
+const sleep = (ms) => new Promise((resolve) => setTimeout(resolve, ms));
+
+// Each call is a short, separate injection, so a page navigation caused by
+// clicking "Contact info" cannot kill a long-running in-page wait.
+async function runPageMethod(tabId, method) {
+  const [injection] = await chrome.scripting.executeScript({
+    target: { tabId },
+    args: [method],
+    func: (name) =>
+      globalThis.liContactInfo ? { value: globalThis.liContactInfo[name]() } : { missing: true },
+  });
+  return injection ? injection.result : undefined;
+}
+
+async function callInTab(tabId, method) {
+  try {
+    let result = await runPageMethod(tabId, method);
+    if (result?.missing) {
+      await chrome.scripting.executeScript({ target: { tabId }, files: ['contact-info.js'] });
+      result = await runPageMethod(tabId, method);
+    }
+    return result?.value;
+  } catch (err) {
+    return undefined;
+  }
+}
+
+async function pollTab(tabId, method, accept, timeoutMs) {
+  const start = Date.now();
+  while (Date.now() - start < timeoutMs) {
+    const tab = await chrome.tabs.get(tabId).catch(() => null);
+    if (!tab) throw new Error('Profile tab was closed');
+    if ((tab.url || '').includes('linkedin.com')) {
+      const value = await callInTab(tabId, method);
+      if (accept(value)) return value;
+    }
+    await sleep(150);
+  }
+  return null;
+}
+
+function modalHasSettled() {
+  let previousText = null;
+  let sameReads = 0;
+  return (value) => {
+    if (!value) {
+      previousText = null;
+      sameReads = 0;
+      return false;
+    }
+    sameReads = value.modalText === previousText ? sameReads + 1 : 0;
+    previousText = value.modalText;
+    return sameReads >= 2;
+  };
+}
+
 async function processSingleProfile(profileUrl, fileHandle) {
   let tabId = null;
 
   try {
-    // 1. Open 1 profile tab and wait for browser load completion
     const tab = await chrome.tabs.create({ url: profileUrl, active: true });
     tabId = tab.id;
-    await waitForTabComplete(tabId);
 
-    const [{ result }] = await chrome.scripting.executeScript({
-      target: { tabId },
-      args: [profileUrl],
-      func: async (targetProfileUrl) => {
-        const pause = (ms) => new Promise((r) => setTimeout(r, ms));
-
-        if (window.location.href.includes('/checkpoint')) {
+    let clicked = false;
+    let contact = null;
+    let stats = { connections: null, followers: null };
+    for (let attempt = 0; attempt < 3 && !contact; attempt++) {
+      const alreadyOpen = attempt > 0 && (await callInTab(tabId, 'modalOpen'));
+      if (!alreadyOpen) {
+        const click = await pollTab(
+          tabId,
+          'clickContactInfo',
+          (v) => Boolean(v?.clicked || v?.blocked),
+          60000
+        );
+        if (!click) break;
+        if (click.blocked) {
+          await appendJsonToFile(fileHandle, {
+            status: 'STOPPED_EARLY',
+            reason: 'LinkedIn security checkpoint detected',
+            timestamp: new Date().toISOString(),
+          });
           return { checkpoint: true };
         }
-
-        // Locate "Contact info" link near profile header (image & name)
-        const findTopCardContactLink = () => {
-          const topSection =
-            document.querySelector('h1')?.closest('section') ||
-            document.querySelector('main section') ||
-            document.body;
-
-          return (
-            topSection.querySelector('a#top-card-text-details-contact-info') ||
-            topSection.querySelector('a[href*="/overlay/contact-info/"]') ||
-            Array.from(topSection.querySelectorAll('a, button')).find(
-              (el) => el.innerText && el.innerText.trim().toLowerCase() === 'contact info'
-            )
-          );
-        };
-
-        // 2. Wait for the profile page and top card "Contact info" link to load completely
-        let contactLink = null;
-        const pageReadyStart = Date.now();
-        while (Date.now() - pageReadyStart < 15000) {
-          const hasProfileHeader = Boolean(document.querySelector('h1')?.innerText?.trim());
-          const candidateLink = findTopCardContactLink();
-          if (hasProfileHeader && candidateLink) {
-            contactLink = candidateLink;
-            break;
-          }
-          await pause(300);
-        }
-
-        if (!contactLink) {
-          return {
-            error: 'Contact Info link not found after profile loaded',
-            profileUrl: targetProfileUrl,
-          };
-        }
-
-        // Small settle delay to ensure React click handlers are attached
-        await pause(400);
-
-        // 3. Click the "Contact info" link ONLY ONCE
-        contactLink.scrollIntoView({ block: 'center', behavior: 'instant' });
-        contactLink.click();
-
-        // 4. Wait until the Contact Info modal opens and finishes loading its content
-        const getLoadedModal = () => {
-          const dialogs = Array.from(
-            document.querySelectorAll(
-              'div[role="dialog"], .artdeco-modal, #artdeco-modal-outlet div[role="dialog"]'
-            )
-          );
-
-          for (const dialog of dialogs) {
-            const rect = dialog.getBoundingClientRect();
-            if (rect.width < 100 || rect.height < 80) continue;
-
-            // Check that no loading spinner is active inside the modal
-            const hasSpinner = Boolean(
-              dialog.querySelector('.artdeco-spinner, [role="progressbar"]')
-            );
-            if (hasSpinner) continue;
-
-            const text = (dialog.innerText || '').trim();
-            const hasContactContent =
-              text.includes('linkedin.com/in/') ||
-              dialog.querySelector('a[href^="mailto:"]') ||
-              dialog.querySelector('a[href^="tel:"]') ||
-              dialog.querySelectorAll('section').length > 0;
-
-            if (text.toLowerCase().includes('contact info') && hasContactContent) {
-              return dialog;
-            }
-          }
-          return null;
-        };
-
-        let modal = null;
-        const modalWaitStart = Date.now();
-        while (Date.now() - modalWaitStart < 15000) {
-          modal = getLoadedModal();
-          if (modal) break;
-          await pause(250);
-        }
-
-        if (!modal) {
-          return {
-            error: 'Contact Info modal did not finish loading after single click',
-            profileUrl: targetProfileUrl,
-          };
-        }
-
-        // Wait until modal text stabilizes (ensures async fields are completely rendered)
-        let prevText = modal.innerText || '';
-        for (let check = 0; check < 4; check++) {
-          await pause(300);
-          const currentText = modal.innerText || '';
-          if (currentText === prevText && currentText.length > 0) break;
-          prevText = currentText;
-        }
-
-        // 5. Read the modal content
-        const name =
-          modal.querySelector('h1, #pv-contact-info')?.innerText?.trim() ||
-          document.querySelector('h1')?.innerText?.trim() ||
-          'Unknown';
-
-        const modalText = modal.innerText || '';
-        const lines = modalText
-          .split('\n')
-          .map((l) => l.trim())
-          .filter(Boolean);
-
-        const mailtoEmails = Array.from(modal.querySelectorAll('a[href^="mailto:"]')).map((a) =>
-          a.href.replace(/^mailto:/i, '').trim()
-        );
-        const textEmails = modalText.match(/[a-zA-Z0-9._%+-]+@[a-zA-Z0-9.-]+\.[a-zA-Z]{2,}/g) || [];
-        const emails = Array.from(new Set([...mailtoEmails, ...textEmails]));
-
-        const telPhones = Array.from(modal.querySelectorAll('a[href^="tel:"]')).map((a) =>
-          a.href.replace(/^tel:/i, '').trim()
-        );
-        const labeledPhones = [];
-        for (let i = 0; i < lines.length; i++) {
-          if (lines[i].toLowerCase() === 'phone' || lines[i].toLowerCase() === 'phones') {
-            for (let j = i + 1; j < Math.min(i + 4, lines.length); j++) {
-              if (/^[\+\d\(\)\-\s\.]{7,25}$/.test(lines[j])) {
-                labeledPhones.push(lines[j]);
-              }
-            }
-          }
-        }
-        const phones = Array.from(new Set([...telPhones, ...labeledPhones]));
-
-        const websites = Array.from(
-          new Set(
-            Array.from(modal.querySelectorAll('a[href^="http"]'))
-              .map((a) => a.href.trim())
-              .filter((href) => !href.includes('linkedin.com'))
-          )
-        );
-
-        const getFieldAfterLabel = (label) => {
-          const idx = lines.findIndex((l) => l.toLowerCase() === label.toLowerCase());
-          return idx !== -1 && lines[idx + 1] ? lines[idx + 1] : null;
-        };
-
-        const address = getFieldAfterLabel('Address');
-        const birthday = getFieldAfterLabel('Birthday');
-        const connectedOn = getFieldAfterLabel('Connected');
-
-        const cleanLines = lines.filter(
-          (l) => !['contact info', 'dismiss', name.toLowerCase()].includes(l.toLowerCase())
-        );
-
-        return {
-          data: {
-            name,
-            profileUrl: targetProfileUrl,
-            emails,
-            phones,
-            websites,
-            address,
-            birthday,
-            connectedOn,
-            rawModalLines: cleanLines,
-            scrapedAt: new Date().toISOString(),
-          },
-        };
-      },
-    });
-
-    if (result?.checkpoint) {
-      await appendJsonToFile(fileHandle, {
-        status: 'STOPPED_EARLY',
-        reason: 'LinkedIn security checkpoint detected',
-        timestamp: new Date().toISOString(),
-      });
-      return { checkpoint: true };
+        clicked = true;
+        if (click.stats) stats = click.stats;
+      }
+      // A click made before LinkedIn finished wiring the link does nothing;
+      // if no modal shows up shortly, click again.
+      const opened = await pollTab(tabId, 'modalOpen', (v) => v === true, 4000);
+      if (!opened) continue;
+      contact = await pollTab(tabId, 'readModal', modalHasSettled(), 15000);
     }
 
-    const recordToWrite = result?.error
-      ? {
-          profileUrl: result.profileUrl,
-          error: result.error,
-          scrapedAt: new Date().toISOString(),
-        }
-      : result.data;
+    if (!contact) {
+      await appendJsonToFile(fileHandle, {
+        profileUrl,
+        error: clicked
+          ? 'Clicked Contact info but the modal did not open'
+          : 'Contact info link was not found on the profile',
+        scrapedAt: new Date().toISOString(),
+      });
+      return { saved: true };
+    }
 
-    // 6. Copy data to the selected .txt file before closing the profile page
-    await appendJsonToFile(fileHandle, recordToWrite);
+    const finalPage = await callInTab(tabId, 'pageState');
+    const name = (finalPage?.title || '')
+      .replace(/^\(\d+\)\s*/, '')
+      .split('|')[0]
+      .trim();
+
+    // The followers count can render after the top card, so read again now.
+    const laterStats = await callInTab(tabId, 'profileStats');
+
+    await appendJsonToFile(fileHandle, {
+      name: name || null,
+      profileUrl,
+      connections: stats.connections || laterStats?.connections || null,
+      followers: stats.followers || laterStats?.followers || null,
+      emails: contact.emails,
+      phones: contact.phones,
+      mobiles: contact.mobiles,
+      scrapedAt: new Date().toISOString(),
+    });
     return { saved: true };
   } catch (err) {
     await appendJsonToFile(fileHandle, {
@@ -412,7 +312,7 @@ async function runSequentialScrape(urls, fileHandle) {
     const url = urls[i];
     await syncState(
       true,
-      `Opening profile ${i + 1} of ${urls.length}...\nSaved to file: ${savedCount}`
+      `Profile ${i + 1} of ${urls.length}: waiting for the Contact info link...\nSaved to file: ${savedCount}`
     );
 
     const outcome = await processSingleProfile(url, fileHandle);

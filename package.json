@@ -1,0 +1,10 @@
+{
+  "name": "li-connection-reader",
+  "private": true,
+  "scripts": {
+    "test": "node --test contact-info.test.js"
+  },
+  "devDependencies": {
+    "linkedom": "^0.18.12"
+  }
+}

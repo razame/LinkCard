@@ -1,7 +1,7 @@
 {
   "manifest_version": 3,
   "name": "LinkedIn Connection Contact Reader",
-  "version": "1.3",
+  "version": "1.10",
   "description": "Appends LinkedIn connection contact details directly to an existing .txt file.",
   "permissions": ["activeTab", "scripting", "tabs", "storage"],
   "host_permissions": ["https://www.linkedin.com/*"],
